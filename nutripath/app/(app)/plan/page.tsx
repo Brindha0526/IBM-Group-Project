@@ -11,6 +11,14 @@
 import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { buildMealPrefill, saveMealPrefill } from '@/lib/meal-prefill'
+import {
+  GROCERY_CHANGED_EVENT,
+  isMealInList,
+  loadGroceryItems,
+  mealToGroceryItems,
+  mergeGroceryItems,
+  saveGroceryItems,
+} from '@/lib/grocery'
 import type {
   VerifiedMealPlan,
   VerifiedDayPlan,
@@ -147,54 +155,24 @@ function IngredientList({
 }
 
 function SaveToGroceryButton({ meal, dayLabel }: { meal: VerifiedMeal; dayLabel: string }) {
-  // Combine verified + unverified — grocery list only needs names, not nutrition data.
-  const allIngredients = [
-    ...meal.ingredients.map((ing) => ({ name: ing.name, servingG: ing.servingG })),
-    ...meal.unverifiedIngredients.map((ing) => ({ name: ing.name, servingG: ing.servingG })),
-  ]
+  const items = mealToGroceryItems(meal, dayLabel)
+  const [saved, setSaved] = useState(false)
 
-  // Derive saved state directly from localStorage so it survives re-renders and
-  // collapses — the button stays green for the life of the page session.
-  function isSaved(): boolean {
-    try {
-      const existing = JSON.parse(
-        localStorage.getItem('nutripath_grocery_items') ?? '[]'
-      ) as Array<{ name: string; mealName: string; dayLabel: string }>
-      // A meal is "saved" if every one of its ingredients is already in the list
-      return allIngredients.length > 0 && allIngredients.every((ing) =>
-        existing.some((e) => e.name === ing.name && e.dayLabel === dayLabel)
-      )
-    } catch {
-      return false
-    }
-  }
+  // Read localStorage after mount (not during render) to avoid a hydration
+  // mismatch, and again whenever the list changes (e.g. "Add plan to grocery list")
+  useEffect(() => {
+    const refresh = () => setSaved(isMealInList(loadGroceryItems(), meal.name, dayLabel))
+    refresh()
+    window.addEventListener(GROCERY_CHANGED_EVENT, refresh)
+    return () => window.removeEventListener(GROCERY_CHANGED_EVENT, refresh)
+  }, [meal.name, dayLabel])
 
-  const [saved, setSaved] = useState(() => isSaved())
+  if (items.length === 0) return null
 
   function handleSave() {
-    const existing = JSON.parse(
-      localStorage.getItem('nutripath_grocery_items') ?? '[]'
-    ) as Array<{ name: string; servingG: number; mealName: string; dayLabel: string }>
-
-    const newItems = allIngredients.map((ing) => ({
-      name: ing.name,
-      servingG: ing.servingG,
-      mealName: meal.name,
-      dayLabel,
-    }))
-
-    const deduped = [
-      ...existing.filter(
-        (e) => !newItems.some((n) => n.name === e.name && n.dayLabel === e.dayLabel)
-      ),
-      ...newItems,
-    ]
-
-    localStorage.setItem('nutripath_grocery_items', JSON.stringify(deduped))
-    setSaved(true)   // stays true — no timeout reset
+    saveGroceryItems(mergeGroceryItems(loadGroceryItems(), items))
+    setSaved(true)
   }
-
-  if (allIngredients.length === 0) return null
 
   return (
     <button
@@ -208,6 +186,32 @@ function SaveToGroceryButton({ meal, dayLabel }: { meal: VerifiedMeal; dayLabel:
       }`}
     >
       {saved ? '✓ In Grocery List' : 'Save to Grocery List'}
+    </button>
+  )
+}
+
+/** Adds every meal in the plan to the grocery list in one go. */
+function AddPlanToGroceryButton({ plan }: { plan: VerifiedMealPlan }) {
+  const [done, setDone] = useState(false)
+  const items = plan.days.flatMap((d) => d.meals.flatMap((m) => mealToGroceryItems(m, d.dayLabel)))
+  if (items.length === 0) return null
+
+  function handleClick() {
+    saveGroceryItems(mergeGroceryItems(loadGroceryItems(), items))
+    setDone(true)
+  }
+
+  return done ? (
+    <a href="/grocery" className="rounded border border-green-200 bg-green-50 px-3 py-1.5 text-xs font-medium text-green-700 hover:bg-green-100">
+      ✓ Added — view grocery list →
+    </a>
+  ) : (
+    <button
+      type="button"
+      onClick={handleClick}
+      className="rounded border border-blue-300 bg-white px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-50"
+    >
+      🛒 Add plan to grocery list
     </button>
   )
 }
@@ -523,6 +527,10 @@ export default function PlanPage() {
               <strong>Note:</strong> {plan.sensitiveConditionWarning}
             </div>
           )}
+
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <AddPlanToGroceryButton key={plan.days.flatMap((d) => d.meals.map((m) => m.name)).join("|")} plan={plan} />
+          </div>
 
           {/* Calorie range the portions were sized to */}
           {plan.calorieTarget && (
