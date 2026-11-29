@@ -30,6 +30,9 @@ import {
   type WeekSummary,
   type FoodFrequency,
 } from '@/lib/summary'
+import { suggestFoodsForGoals, type GoalSuggestion } from '@/lib/goal-suggestions'
+import { buildDietRestrictions } from '@/lib/diet-rules'
+import { SEED_FOODS } from '@/data/seed-foods'
 
 interface SummaryProfile {
   hideCalories: boolean
@@ -38,6 +41,54 @@ interface SummaryProfile {
   careTeamFlags: string[]
   medications: string[]
   allergens: string[]
+  cuisines: string[]
+  religiousRules: string[]
+  preferences: string[]
+}
+
+// ─── Ideas for next week ──────────────────────────────────────────────────────
+
+function GoalIdeas({ suggestions }: { suggestions: GoalSuggestion[] }) {
+  if (suggestions.length === 0) return null
+  return (
+    <section className="rounded-lg border border-gray-200 bg-white p-4 space-y-4 print:hidden">
+      <div>
+        <h2 className="text-sm font-semibold text-gray-900">Ideas for next week</h2>
+        <p className="text-xs text-gray-500">
+          Foods that fit your allergies and food preferences, picked from our curated list. Tap one to log it.
+        </p>
+      </div>
+      {suggestions.map((s) => (
+        <div key={s.goalLabel} className="space-y-2">
+          <p className="text-sm text-gray-700">
+            <span className="font-medium">{s.goalLabel}</span>{' '}
+            <span className="text-gray-500">
+              — reached on {s.daysMet} of {s.daysLogged} logged day{s.daysLogged === 1 ? '' : 's'}. Some foods rich in {s.nutrientName}:
+            </span>
+          </p>
+          <ul className="flex flex-wrap gap-2">
+            {s.foods.map((f) => (
+              <li key={f.fdcId}>
+                <Link
+                  href={`/log?fdcId=${encodeURIComponent(f.fdcId)}&name=${encodeURIComponent(f.name)}`}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-gray-200 bg-gray-50 px-3 py-1 text-xs text-gray-700 hover:border-blue-300 hover:bg-blue-50"
+                  title={f.amountText}
+                >
+                  {f.name}
+                  <span className="text-gray-400">{f.amountText}</span>
+                  {f.cuisineMatch && <span className="text-green-700" aria-label="Matches your cuisines">★</span>}
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+      <p className="text-xs text-gray-400">
+        ★ matches cuisines you enjoy. Values are approximate per 100 g (USDA reference). Not medical advice — your care
+        team can help you find what works for you.
+      </p>
+    </section>
+  )
 }
 
 // ─── Chart ────────────────────────────────────────────────────────────────────
@@ -352,6 +403,16 @@ function SummaryPageInner() {
     })
   }, [week, shownGoals, profile, allLogs])
 
+  const ideas = useMemo(
+    () =>
+      suggestFoodsForGoals(week.goalStats, SEED_FOODS, {
+        allergens: profile?.allergens ?? [],
+        cuisines: profile?.cuisines ?? [],
+        restrictions: buildDietRestrictions(profile?.religiousRules ?? [], profile?.preferences ?? []),
+      }),
+    [week, profile]
+  )
+
   const report = useMemo(
     () =>
       buildWeeklyReport(week, shownGoals, {
@@ -432,6 +493,8 @@ function SummaryPageInner() {
                 <h2 className="mb-3 text-sm font-semibold text-gray-900">Goals by day</h2>
                 <GoalsGrid days={week.days} goals={shownGoals} />
               </section>
+
+              <GoalIdeas suggestions={ideas} />
             </>
           )}
 
