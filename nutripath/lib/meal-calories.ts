@@ -101,7 +101,7 @@ function roundGrams(g: number): number {
   return Math.max(5, Math.round(g / 5) * 5)
 }
 
-function scaleMeal(meal: VerifiedMeal, factor: number): VerifiedMeal {
+export function scaleMeal(meal: VerifiedMeal, factor: number): VerifiedMeal {
   const ingredients = meal.ingredients.map((ing) => {
     const newG = roundGrams(ing.servingG * factor)
     const ratio = ing.servingG > 0 ? newG / ing.servingG : 1
@@ -133,20 +133,46 @@ export function fitDayToTarget(
 
   const meals = factor === 1 ? day.meals : day.meals.map((m) => scaleMeal(m, factor))
   const dayTotals = factor === 1 ? day.dayTotals : sumNutrients(meals.map((m) => m.totals))
-  const kcal = dayTotals.calories
-
-  // Rounding grams can nudge a day just outside the range; allow 2% slack
-  const slackMin = target.rangeMin * 0.98
-  const slackMax = target.rangeMax * 1.02
-  const status: DayCalorieStatus = kcal < slackMin ? 'below' : kcal > slackMax ? 'above' : 'in-range'
-
-  const floor = checkCalorieFloor({ totalCalories: kcal, consecutiveLowDays: 0 })
   return {
     day: { ...day, meals, dayTotals },
-    fit: {
-      status,
-      scale: Math.round(factor * 100) / 100,
-      floorWarning: floor.level === 'ok' ? undefined : floor.warnings[0],
-    },
+    fit: { ...dayCalorieFit(dayTotals.calories, target), scale: Math.round(factor * 100) / 100 },
+  }
+}
+
+/** How a day's calories compare with the range, without changing portions. */
+export function dayCalorieFit(kcal: number, target: CalorieTarget): CalorieFit {
+  if (!(kcal > 0)) return { status: 'unknown', scale: 1 }
+  // Rounding grams can nudge a day just outside the range; allow 2% slack
+  const status: DayCalorieStatus =
+    kcal < target.rangeMin * 0.98 ? 'below' : kcal > target.rangeMax * 1.02 ? 'above' : 'in-range'
+  const floor = checkCalorieFloor({ totalCalories: kcal, consecutiveLowDays: 0 })
+  return { status, scale: 1, floorWarning: floor.level === 'ok' ? undefined : floor.warnings[0] }
+}
+
+/**
+ * Scales a (swapped-in) meal so it provides about `kcal`, within
+ * MIN_SCALE…MAX_SCALE, keeping the rest of the day's balance unchanged.
+ */
+export function scaleMealToKcal(meal: VerifiedMeal, kcal: number): VerifiedMeal {
+  const current = meal.totals.calories
+  if (!(current > 0) || !(kcal > 0)) return meal
+  const factor = Math.min(Math.max(kcal / current, MIN_SCALE), MAX_SCALE)
+  return Math.abs(factor - 1) < 0.05 ? meal : scaleMeal(meal, factor)
+}
+
+/** Replaces one meal in a day and recomputes the day's totals and fit. */
+export function replaceMealInDay(
+  day: VerifiedDayPlan,
+  mealIndex: number,
+  meal: VerifiedMeal,
+  target: CalorieTarget | undefined
+): VerifiedDayPlan {
+  const meals = day.meals.map((m, i) => (i === mealIndex ? meal : m))
+  const dayTotals = sumNutrients(meals.map((m) => m.totals))
+  return {
+    ...day,
+    meals,
+    dayTotals,
+    calorieFit: target ? dayCalorieFit(dayTotals.calories, target) : day.calorieFit,
   }
 }

@@ -20,9 +20,46 @@ import {
   saveGroceryItems,
 } from '@/lib/grocery'
 import { isPantryItem, parsePantryInput, PANTRY_STORAGE_KEY, MAX_PANTRY_ITEMS } from '@/lib/pantry'
+import { replaceMealInDay } from '@/lib/meal-calories'
 
 /** Ingredients the user has at home, for the plan currently shown */
 const PantryContext = createContext<string[]>([])
+
+/** Replaces one meal in the plan; resolves to an error message, or null on success */
+type SwapMeal = (dayIndex: number, mealIndex: number) => Promise<string | null>
+const SwapContext = createContext<SwapMeal | null>(null)
+
+const PLAN_SESSION_KEY = 'nutripath_meal_plan'
+
+function SwapMealButton({ dayIndex, mealIndex }: { dayIndex: number; mealIndex: number }) {
+  const swap = useContext(SwapContext)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  if (!swap) return null
+
+  async function handleClick() {
+    setBusy(true)
+    setError(null)
+    const err = await swap!(dayIndex, mealIndex)
+    setBusy(false)
+    if (err) setError(err)
+  }
+
+  return (
+    <span className="flex flex-col items-end">
+      <button
+        type="button"
+        onClick={handleClick}
+        disabled={busy}
+        title="Get a different meal that still fits your profile"
+        className="text-xs font-medium rounded px-3 py-1.5 border border-gray-300 bg-white text-gray-700 hover:border-blue-400 hover:text-blue-700 disabled:opacity-60"
+      >
+        {busy ? 'Finding another…' : '↻ Swap meal'}
+      </button>
+      {error && <span className="mt-1 max-w-xs text-right text-xs text-red-600">{error}</span>}
+    </span>
+  )
+}
 import type {
   VerifiedMealPlan,
   VerifiedDayPlan,
@@ -263,10 +300,14 @@ function MealCard({
   meal,
   dayLabel,
   hideCalories,
+  dayIndex,
+  mealIndex,
 }: {
   meal: VerifiedMeal
   dayLabel: string
   hideCalories: boolean
+  dayIndex: number
+  mealIndex: number
 }) {
   const [expanded, setExpanded] = useState(true)
   const removedCount = meal.unverifiedIngredients.filter(isSafetyRemoval).length
@@ -346,7 +387,8 @@ function MealCard({
           )}
 
           {/* Actions — log the meal / save to grocery */}
-          <div className="flex flex-wrap justify-end gap-2">
+          <div className="flex flex-wrap items-start justify-end gap-2">
+            <SwapMealButton dayIndex={dayIndex} mealIndex={mealIndex} />
             <LogThisMealButton meal={meal} dayLabel={dayLabel} />
             <SaveToGroceryButton meal={meal} dayLabel={dayLabel} />
           </div>
@@ -364,9 +406,11 @@ const FIT_LABELS: Record<string, { text: string; className: string }> = {
 
 function DaySection({
   day,
+  dayIndex,
   hideCalories,
 }: {
   day: VerifiedDayPlan
+  dayIndex: number
   hideCalories: boolean
 }) {
   const fit = day.calorieFit
@@ -392,12 +436,14 @@ function DaySection({
       )}
 
       <div className="space-y-3">
-        {day.meals.map((meal) => (
+        {day.meals.map((meal, mealIndex) => (
           <MealCard
-            key={meal.name + meal.mealType}
+            key={`${mealIndex}-${meal.name}`}
             meal={meal}
             dayLabel={day.dayLabel}
             hideCalories={hideCalories}
+            dayIndex={dayIndex}
+            mealIndex={mealIndex}
           />
         ))}
       </div>
@@ -434,6 +480,52 @@ export default function PlanPage() {
   useEffect(() => {
     try { setPantryInput(localStorage.getItem(PANTRY_STORAGE_KEY) ?? '') } catch { /* ignore */ }
   }, [])
+
+  // Keep the plan for this browser session, so it survives "Log this meal",
+  // the grocery list and coming back to this page
+  useEffect(() => {
+    try {
+      const saved = sessionStorage.getItem(PLAN_SESSION_KEY)
+      if (saved) setPlan(JSON.parse(saved) as VerifiedMealPlan)
+    } catch { /* ignore */ }
+  }, [])
+
+  useEffect(() => {
+    if (!plan) return
+    try { sessionStorage.setItem(PLAN_SESSION_KEY, JSON.stringify(plan)) } catch { /* ignore */ }
+  }, [plan])
+
+  const swapMeal: SwapMeal = async (dayIndex, mealIndex) => {
+    if (!plan) return 'No plan loaded.'
+    const day = plan.days[dayIndex]
+    const meal = day?.meals[mealIndex]
+    if (!meal) return 'Meal not found.'
+    try {
+      const res = await fetch('/api/ai/meal-plan/swap', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mealType: meal.mealType,
+          mealName: meal.name,
+          otherMealNames: day.meals.filter((_, i) => i !== mealIndex).map((m) => m.name),
+          targetKcal: meal.totals.calories >= 50 ? Math.min(meal.totals.calories, 2500) : undefined,
+          pantry: plan.pantry ?? [],
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.meal) return data.error ?? 'Could not swap this meal. Please try again.'
+      setPlan((prev) => {
+        if (!prev) return prev
+        const days = prev.days.map((d, i) =>
+          i === dayIndex ? replaceMealInDay(d, mealIndex, data.meal as VerifiedMeal, prev.calorieTarget) : d
+        )
+        return { ...prev, days }
+      })
+      return null
+    } catch {
+      return 'Network error — please try again.'
+    }
+  }
 
   function updatePantry(value: string) {
     setPantryInput(value)
@@ -562,6 +654,7 @@ export default function PlanPage() {
 
       {/* Plan results */}
       {plan && !loading && (
+        <SwapContext.Provider value={swapMeal}>
         <PantryContext.Provider value={plan.pantry ?? []}>
         <div className="space-y-6">
           {/* Sensitive condition warning */}
@@ -591,8 +684,8 @@ export default function PlanPage() {
           )}
 
           {/* Day sections */}
-          {plan.days.map((day) => (
-            <DaySection key={day.dayLabel} day={day} hideCalories={hideCalories} />
+          {plan.days.map((day, dayIndex) => (
+            <DaySection key={`${dayIndex}-${day.dayLabel}`} day={day} dayIndex={dayIndex} hideCalories={hideCalories} />
           ))}
 
           {/* Disclaimers */}
@@ -605,6 +698,7 @@ export default function PlanPage() {
           </div>
         </div>
         </PantryContext.Provider>
+        </SwapContext.Provider>
       )}
 
       {/* Empty state — no plan generated yet */}
