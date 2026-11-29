@@ -14,6 +14,7 @@ import type { NutrientTarget } from '@/types/goals'
 import { matchAllergens } from '@/lib/safety/allergens'
 import { localDateKey, lastNDateKeys, logRangeQuery } from '@/lib/dates'
 import { loadMealPrefill, clearMealPrefill, type MealPrefill } from '@/lib/meal-prefill'
+import { buildQuickFoods, shortFoodName, type QuickFood, type QuickFoods } from '@/lib/quick-foods'
 import { extractCalories, nutrientTotal } from '@/lib/summary'
 
 // ---------------------------------------------------------------------------
@@ -257,6 +258,51 @@ function MealPrefillPanel({
 }
 
 // ---------------------------------------------------------------------------
+// Quick add — one tap re-logs a frequent / recent food (with Undo)
+// ---------------------------------------------------------------------------
+
+function QuickAddChips({
+  quick,
+  busyId,
+  onAdd,
+}: {
+  quick: QuickFoods
+  busyId: string | null
+  onAdd: (food: QuickFood) => void
+}) {
+  const rows: { title: string; foods: QuickFood[] }[] = [
+    { title: 'Frequent', foods: quick.frequent },
+    { title: 'Recent', foods: quick.recent },
+  ].filter((r) => r.foods.length > 0)
+  if (rows.length === 0) return null
+
+  return (
+    <div className="space-y-2">
+      <p className="text-sm font-medium text-gray-700">Quick add</p>
+      {rows.map((row) => (
+        <div key={row.title} className="flex flex-wrap items-center gap-2">
+          <span className="w-16 shrink-0 text-xs text-gray-500">{row.title}</span>
+          {row.foods.map((f) => (
+            <button
+              key={f.fdcId}
+              type="button"
+              onClick={() => onAdd(f)}
+              disabled={busyId !== null}
+              title={`Log ${f.servingG}g of ${f.foodName}`}
+              className="rounded-full border border-gray-300 bg-white px-3 py-1 text-xs text-gray-700 hover:border-blue-400 hover:text-blue-700 disabled:opacity-50"
+            >
+              {busyId === f.fdcId ? 'Adding…' : (
+                <>+ {shortFoodName(f.foodName)} <span className="text-gray-400">{f.servingG}g</span></>
+              )}
+            </button>
+          ))}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
 // Tab 1 — Log food
 // ---------------------------------------------------------------------------
 
@@ -289,6 +335,67 @@ function LogFoodTab({
   const [logsLoading, setLogsLoading] = useState(true)
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [breakingDown, setBreakingDown] = useState(false)
+  const [quick, setQuick] = useState<QuickFoods>({ frequent: [], recent: [] })
+  const [quickBusy, setQuickBusy] = useState<string | null>(null)
+  const [undo, setUndo] = useState<{ id: string; name: string } | null>(null)
+  const [deletingId, setDeletingId] = useState<string | null>(null)
+
+  // Foods from the last 30 days, for Quick add
+  const loadQuick = useCallback(async () => {
+    const end = new Date()
+    const start = new Date(end.getTime() - 30 * 24 * 60 * 60 * 1000)
+    try {
+      const res = await fetch(`/api/log?start=${encodeURIComponent(start.toISOString())}&end=${encodeURIComponent(end.toISOString())}`)
+      if (res.ok) {
+        const data = await res.json()
+        setQuick(buildQuickFoods(data.logs ?? []))
+      }
+    } catch { /* Quick add is optional */ }
+  }, [])
+
+  useEffect(() => { loadQuick() }, [loadQuick])
+
+  async function handleQuickAdd(food: QuickFood) {
+    setQuickBusy(food.fdcId)
+    setWarnings([])
+    setError(null)
+    setUndo(null)
+    try {
+      const res = await fetch('/api/log', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fdcId: food.fdcId, foodName: food.foodName, servingG: food.servingG }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok) {
+        setWarnings(data.warnings ?? [])
+        if (data.log?.id) setUndo({ id: data.log.id, name: shortFoodName(food.foodName) })
+        onLogged()
+        await Promise.all([loadLogs(), loadQuick()])
+      } else {
+        setError(data.error ?? 'Failed to log food')
+        setWarnings(data.warnings ?? [])
+      }
+    } finally {
+      setQuickBusy(null)
+    }
+  }
+
+  async function handleDelete(id: string) {
+    setDeletingId(id)
+    try {
+      const res = await fetch(`/api/log?id=${encodeURIComponent(id)}`, { method: 'DELETE' })
+      if (res.ok) {
+        if (undo?.id === id) setUndo(null)
+        onLogged()
+        await Promise.all([loadLogs(), loadQuick()])
+      } else {
+        setError('Could not remove that entry. Please try again.')
+      }
+    } finally {
+      setDeletingId(null)
+    }
+  }
   const [breakdownError, setBreakdownError] = useState<string | null>(null)
 
   // "Describe what you ate" — AI breaks a dish into USDA-matched ingredients
@@ -402,8 +509,9 @@ function LogFoodTab({
         setQuery('')
         setResults([])
         setServingG(100)
+        setUndo(data.log?.id ? { id: data.log.id, name: shortFoodName(selected.description) } : null)
         onLogged()
-        await loadLogs()
+        await Promise.all([loadLogs(), loadQuick()])
       } else {
         setError(data.error ?? 'Failed to log food')
         setWarnings(data.warnings ?? [])
@@ -419,9 +527,27 @@ function LogFoodTab({
         <MealPrefillPanel
           key={`${mealPrefill.source ?? 'plan'}:${mealPrefill.mealName}:${mealPrefill.items.map((i) => i.fdcId).join(',')}`}
           prefill={mealPrefill}
-          onItemLogged={async () => { onLogged(); await loadLogs() }}
+          onItemLogged={async () => { onLogged(); await Promise.all([loadLogs(), loadQuick()]) }}
           onClose={() => { clearMealPrefill(); setMealPrefill(null) }}
         />
+      )}
+
+      {!selected && (
+        <QuickAddChips quick={quick} busyId={quickBusy} onAdd={handleQuickAdd} />
+      )}
+
+      {undo && (
+        <div className="flex items-center justify-between rounded border border-green-200 bg-green-50 px-3 py-2 text-sm text-green-800">
+          <span>Logged {undo.name}.</span>
+          <button
+            type="button"
+            onClick={() => handleDelete(undo.id)}
+            disabled={deletingId === undo.id}
+            className="text-xs font-medium underline hover:no-underline disabled:opacity-50"
+          >
+            {deletingId === undo.id ? 'Undoing…' : 'Undo'}
+          </button>
+        </div>
       )}
 
       {/* Search box */}
@@ -592,8 +718,18 @@ function LogFoodTab({
               return (
                 <div key={log.id} className="px-3 py-2 text-sm">
                   <div className={`grid items-start ${hideCalories ? 'grid-cols-3' : 'grid-cols-4'}`}>
-                    <span className="font-medium text-gray-900 truncate pr-2">
-                      {log.foodName}
+                    <span className="flex min-w-0 items-start gap-1.5 pr-2">
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(log.id)}
+                        disabled={deletingId === log.id}
+                        aria-label={`Remove ${log.foodName}`}
+                        title="Remove"
+                        className="mt-0.5 shrink-0 text-gray-300 hover:text-red-600 disabled:opacity-50"
+                      >
+                        ×
+                      </button>
+                      <span className="truncate font-medium text-gray-900">{log.foodName}</span>
                     </span>
                     <span className="text-gray-600">{log.servingG}g</span>
                     {!hideCalories && (

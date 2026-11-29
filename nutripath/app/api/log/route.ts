@@ -236,3 +236,31 @@ export async function POST(request: Request) {
   // 10. Return success with any warnings
   return NextResponse.json({ success: true, warnings: result.warnings, log: savedLog })
 }
+
+// ---------------------------------------------------------------------------
+// DELETE /api/log?id=<logId> — remove one of the user's own log entries
+// (fixing a mistake, or "Undo" after a quick add)
+// ---------------------------------------------------------------------------
+
+const DeleteSchema = z.object({ id: z.string().min(1).max(64) })
+
+export async function DELETE(request: Request) {
+  const user = await getAuthenticatedUser()
+  if (!user) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  }
+
+  const parsed = DeleteSchema.safeParse({ id: new URL(request.url).searchParams.get('id') })
+  if (!parsed.success) {
+    return NextResponse.json({ error: 'Missing log id' }, { status: 400 })
+  }
+
+  // Scoped to the user, so nobody can delete another user's entry by id
+  const { count } = await prisma.foodLog.deleteMany({
+    where: { id: parsed.data.id, userId: user.id },
+  })
+  if (count === 0) {
+    return NextResponse.json({ error: 'Log entry not found' }, { status: 404 })
+  }
+  return NextResponse.json({ success: true })
+}
