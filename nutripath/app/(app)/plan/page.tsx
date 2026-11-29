@@ -8,7 +8,58 @@
 // Nutrition numbers are USDA-sourced — the AI never produces them.
 // A "Not medical advice" note is shown per GUIDELINES §Safety rules rule 9.
 
-import { useState } from 'react'
+import { createContext, useContext, useEffect, useState } from 'react'
+import { useRouter } from 'next/navigation'
+import { buildMealPrefill, saveMealPrefill } from '@/lib/meal-prefill'
+import {
+  GROCERY_CHANGED_EVENT,
+  isMealInList,
+  loadGroceryItems,
+  mealToGroceryItems,
+  mergeGroceryItems,
+  saveGroceryItems,
+} from '@/lib/grocery'
+import { isPantryItem, parsePantryInput, PANTRY_STORAGE_KEY, MAX_PANTRY_ITEMS } from '@/lib/pantry'
+import { replaceMealInDay } from '@/lib/meal-calories'
+
+/** Ingredients the user has at home, for the plan currently shown */
+const PantryContext = createContext<string[]>([])
+
+/** Replaces one meal in the plan; resolves to an error message, or null on success */
+type SwapMeal = (dayIndex: number, mealIndex: number) => Promise<string | null>
+const SwapContext = createContext<SwapMeal | null>(null)
+
+const PLAN_SESSION_KEY = 'nutripath_meal_plan'
+
+function SwapMealButton({ dayIndex, mealIndex }: { dayIndex: number; mealIndex: number }) {
+  const swap = useContext(SwapContext)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  if (!swap) return null
+
+  async function handleClick() {
+    setBusy(true)
+    setError(null)
+    const err = await swap!(dayIndex, mealIndex)
+    setBusy(false)
+    if (err) setError(err)
+  }
+
+  return (
+    <span className="flex flex-col items-end">
+      <button
+        type="button"
+        onClick={handleClick}
+        disabled={busy}
+        title="Get a different meal that still fits your profile"
+        className="text-xs font-medium rounded px-3 py-1.5 border border-gray-300 bg-white text-gray-700 hover:border-blue-400 hover:text-blue-700 disabled:opacity-60"
+      >
+        {busy ? 'Finding another…' : '↻ Swap meal'}
+      </button>
+      {error && <span className="mt-1 max-w-xs text-right text-xs text-red-600">{error}</span>}
+    </span>
+  )
+}
 import type {
   VerifiedMealPlan,
   VerifiedDayPlan,
@@ -18,6 +69,7 @@ import type {
   IngredientNutrients,
   MealType,
 } from '@/types/meal-plan'
+import { isSafetyRemoval } from '@/types/meal-plan'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -84,12 +136,18 @@ function IngredientList({
   verified: VerifiedIngredient[]
   unverified: UnverifiedIngredient[]
 }) {
+  const pantry = useContext(PantryContext)
   return (
     <ul className="space-y-1">
       {verified.map((ing) => (
         <li key={ing.fdcId + ing.name} className="text-sm">
           <div className="flex items-start justify-between gap-2">
             <span className="text-gray-800">
+              {isPantryItem(ing.name, pantry) && (
+                <span className="mr-1 rounded bg-green-50 border border-green-200 px-1 py-0.5 text-[10px] font-medium uppercase tracking-wide text-green-700" title="You said you have this">
+                  have
+                </span>
+              )}
               {ing.name}{' '}
               <span className="text-gray-400 text-xs">
                 ({ing.servingG} g · {ing.usdaDescription})
@@ -118,70 +176,51 @@ function IngredientList({
         </li>
       ))}
 
-      {unverified.map((ing, i) => (
-        <li key={i} className="text-sm">
-          <div className="flex items-start justify-between gap-2">
-            <span className="text-gray-500 line-through">{ing.name}</span>
-            <span className="shrink-0 text-xs font-medium text-gray-500 bg-gray-100 border border-gray-200 rounded px-1.5 py-0.5">
-              Data unavailable
+      {unverified.map((ing, i) =>
+        isSafetyRemoval(ing) ? (
+          <li key={i} className="text-sm">
+            <div className="flex items-start justify-between gap-2">
+              <span className="text-gray-500 line-through">{ing.name}</span>
+              <span className="shrink-0 text-xs font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">
+                Removed for you
+              </span>
+            </div>
+            <p className="text-xs text-gray-500 ml-2">{ing.reason.replace(/^Safety check:\s*/, '')}</p>
+          </li>
+        ) : (
+          <li key={i} className="flex items-start justify-between gap-2 text-sm">
+            <span className="text-gray-700">
+              {ing.name}
+              <span className="ml-1 text-xs text-gray-400">{ing.servingG}g</span>
             </span>
-          </div>
-          <p className="text-xs text-gray-400 ml-2">{ing.reason}</p>
-        </li>
-      ))}
+            <span className="shrink-0 text-xs text-gray-400">no USDA data</span>
+          </li>
+        )
+      )}
     </ul>
   )
 }
 
 function SaveToGroceryButton({ meal, dayLabel }: { meal: VerifiedMeal; dayLabel: string }) {
-  // Combine verified + unverified — grocery list only needs names, not nutrition data.
-  const allIngredients = [
-    ...meal.ingredients.map((ing) => ({ name: ing.name, servingG: ing.servingG })),
-    ...meal.unverifiedIngredients.map((ing) => ({ name: ing.name, servingG: ing.servingG })),
-  ]
+  const pantry = useContext(PantryContext)
+  const items = mealToGroceryItems(meal, dayLabel, pantry)
+  const [saved, setSaved] = useState(false)
 
-  // Derive saved state directly from localStorage so it survives re-renders and
-  // collapses — the button stays green for the life of the page session.
-  function isSaved(): boolean {
-    try {
-      const existing = JSON.parse(
-        localStorage.getItem('nutripath_grocery_items') ?? '[]'
-      ) as Array<{ name: string; mealName: string; dayLabel: string }>
-      // A meal is "saved" if every one of its ingredients is already in the list
-      return allIngredients.length > 0 && allIngredients.every((ing) =>
-        existing.some((e) => e.name === ing.name && e.dayLabel === dayLabel)
-      )
-    } catch {
-      return false
-    }
-  }
+  // Read localStorage after mount (not during render) to avoid a hydration
+  // mismatch, and again whenever the list changes (e.g. "Add plan to grocery list")
+  useEffect(() => {
+    const refresh = () => setSaved(isMealInList(loadGroceryItems(), meal.name, dayLabel))
+    refresh()
+    window.addEventListener(GROCERY_CHANGED_EVENT, refresh)
+    return () => window.removeEventListener(GROCERY_CHANGED_EVENT, refresh)
+  }, [meal.name, dayLabel])
 
-  const [saved, setSaved] = useState(() => isSaved())
+  if (items.length === 0) return null
 
   function handleSave() {
-    const existing = JSON.parse(
-      localStorage.getItem('nutripath_grocery_items') ?? '[]'
-    ) as Array<{ name: string; servingG: number; mealName: string; dayLabel: string }>
-
-    const newItems = allIngredients.map((ing) => ({
-      name: ing.name,
-      servingG: ing.servingG,
-      mealName: meal.name,
-      dayLabel,
-    }))
-
-    const deduped = [
-      ...existing.filter(
-        (e) => !newItems.some((n) => n.name === e.name && n.dayLabel === e.dayLabel)
-      ),
-      ...newItems,
-    ]
-
-    localStorage.setItem('nutripath_grocery_items', JSON.stringify(deduped))
-    setSaved(true)   // stays true — no timeout reset
+    saveGroceryItems(mergeGroceryItems(loadGroceryItems(), items))
+    setSaved(true)
   }
-
-  if (allIngredients.length === 0) return null
 
   return (
     <button
@@ -199,16 +238,80 @@ function SaveToGroceryButton({ meal, dayLabel }: { meal: VerifiedMeal; dayLabel:
   )
 }
 
+/** Adds every meal in the plan to the grocery list in one go. */
+function AddPlanToGroceryButton({ plan }: { plan: VerifiedMealPlan }) {
+  const [done, setDone] = useState(false)
+  const items = plan.days.flatMap((d) => d.meals.flatMap((m) => mealToGroceryItems(m, d.dayLabel, plan.pantry ?? [])))
+  if (items.length === 0) return null
+
+  function handleClick() {
+    saveGroceryItems(mergeGroceryItems(loadGroceryItems(), items))
+    setDone(true)
+  }
+
+  return done ? (
+    <a href="/grocery" className="rounded border border-green-200 bg-green-50 px-3 py-1.5 text-xs font-medium text-green-700 hover:bg-green-100">
+      ✓ Added — view grocery list →
+    </a>
+  ) : (
+    <button
+      type="button"
+      onClick={handleClick}
+      className="rounded border border-blue-300 bg-white px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-50"
+    >
+      🛒 Add plan to grocery list
+    </button>
+  )
+}
+
+function LogThisMealButton({ meal, dayLabel }: { meal: VerifiedMeal; dayLabel: string }) {
+  const router = useRouter()
+  const [failed, setFailed] = useState(false)
+
+  // Only USDA-verified ingredients can be logged (POST /api/log needs an fdcId)
+  if (meal.ingredients.length === 0) return null
+
+  function handleClick() {
+    try {
+      saveMealPrefill(buildMealPrefill(meal, dayLabel))
+      router.push('/log?prefill=meal')
+    } catch {
+      setFailed(true) // sessionStorage unavailable (e.g. some private modes)
+    }
+  }
+
+  return (
+    <>
+      {failed && (
+        <span className="text-xs text-gray-500 self-center">Couldn&apos;t open the log. Try logging items from the Food Log page.</span>
+      )}
+      <button
+        type="button"
+        onClick={handleClick}
+        className="text-xs font-medium rounded px-3 py-1.5 border border-blue-600 text-blue-700 hover:bg-blue-50 transition-colors"
+      >
+        Log this meal
+      </button>
+    </>
+  )
+}
+
 function MealCard({
   meal,
   dayLabel,
   hideCalories,
+  dayIndex,
+  mealIndex,
 }: {
   meal: VerifiedMeal
   dayLabel: string
   hideCalories: boolean
+  dayIndex: number
+  mealIndex: number
 }) {
   const [expanded, setExpanded] = useState(true)
+  const removedCount = meal.unverifiedIngredients.filter(isSafetyRemoval).length
+  const noDataCount = meal.unverifiedIngredients.length - removedCount
 
   return (
     <div
@@ -231,10 +334,10 @@ function MealCard({
               ⚠ Safety note
             </span>
           )}
-          {/* USDA lookup failures — data missing but not a safety concern */}
-          {meal.unverifiedIngredients.length > 0 && (
-            <span className="text-xs text-gray-500 bg-gray-100 border border-gray-200 rounded px-1.5 py-0.5">
-              {meal.unverifiedIngredients.length} nutrition unknown
+          {/* Ingredients removed by a safety rule (e.g. on the allergen list) */}
+          {removedCount > 0 && (
+            <span className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">
+              {removedCount} removed for you
             </span>
           )}
           {meal.unverifiedIngredients.length === 0 && meal.ingredients.length > 0 && !meal.ingredients.some((i) => i.safetyLevel === 'warn') && (
@@ -276,17 +379,17 @@ function MealCard({
             </div>
           )}
 
-          {meal.unverifiedIngredients.length > 0 && (
-            <p className="text-xs text-gray-500 bg-gray-50 border border-gray-100 rounded px-2 py-1.5">
-              ⚠ {meal.unverifiedIngredients.length} ingredient
-              {meal.unverifiedIngredients.length > 1 ? 's' : ''} could not be verified in
-              USDA — nutrient totals exclude{' '}
-              {meal.unverifiedIngredients.length > 1 ? 'them' : 'it'}.
+          {noDataCount > 0 && meal.ingredients.length > 0 && (
+            <p className="text-xs text-gray-400">
+              Totals cover {meal.ingredients.length} of {meal.ingredients.length + noDataCount} ingredients
+              (USDA has no data for the rest).
             </p>
           )}
 
-          {/* Save to grocery — always shown when there are any ingredients */}
-          <div className="flex justify-end">
+          {/* Actions — log the meal / save to grocery */}
+          <div className="flex flex-wrap items-start justify-end gap-2">
+            <SwapMealButton dayIndex={dayIndex} mealIndex={mealIndex} />
+            <LogThisMealButton meal={meal} dayLabel={dayLabel} />
             <SaveToGroceryButton meal={meal} dayLabel={dayLabel} />
           </div>
         </div>
@@ -295,31 +398,52 @@ function MealCard({
   )
 }
 
+const FIT_LABELS: Record<string, { text: string; className: string }> = {
+  'in-range': { text: 'within your range', className: 'text-green-700' },
+  below: { text: 'a little under your range', className: 'text-gray-500' },
+  above: { text: 'a little over your range', className: 'text-gray-500' },
+}
+
 function DaySection({
   day,
+  dayIndex,
   hideCalories,
 }: {
   day: VerifiedDayPlan
+  dayIndex: number
   hideCalories: boolean
 }) {
+  const fit = day.calorieFit
+  const fitLabel = fit ? FIT_LABELS[fit.status] : undefined
   return (
     <section className="space-y-3">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-x-3">
         <h3 className="text-base font-bold text-gray-900">{day.dayLabel}</h3>
         {!hideCalories && (
           <span className="text-sm text-gray-500 tabular-nums">
             ~{fmt(day.dayTotals.calories, 0)} kcal
+            {fitLabel && <span className={`ml-1.5 text-xs ${fitLabel.className}`}>· {fitLabel.text}</span>}
           </span>
         )}
       </div>
 
+      {/* No numbers here, so it shows even when calories are hidden */}
+      {fit?.floorWarning && (
+        <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          This day came out lighter than recommended. Eating enough supports your energy — consider
+          adding a snack or slightly larger portions, or generate a new plan.
+        </p>
+      )}
+
       <div className="space-y-3">
-        {day.meals.map((meal) => (
+        {day.meals.map((meal, mealIndex) => (
           <MealCard
-            key={meal.name + meal.mealType}
+            key={`${mealIndex}-${meal.name}`}
             meal={meal}
             dayLabel={day.dayLabel}
             hideCalories={hideCalories}
+            dayIndex={dayIndex}
+            mealIndex={mealIndex}
           />
         ))}
       </div>
@@ -346,10 +470,77 @@ export default function PlanPage() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [plan, setPlan] = useState<VerifiedMealPlan | null>(null)
-  // hideCalories comes from the API response (profile.hideCalories).
-  // We read it from the plan response's presence of a sensitive note.
-  // For now, default to showing calories; the server already enforces general-only mode.
-  const hideCalories = false
+  // Hide calories if the user set the toggle OR disclosed an ED history.
+  // Defaults to hidden until the profile loads so numbers never flash on screen.
+  const [hideCalories, setHideCalories] = useState(true)
+  // "Use what I have" — remembered on this device
+  const [pantryInput, setPantryInput] = useState('')
+  const pantryItems = parsePantryInput(pantryInput)
+
+  useEffect(() => {
+    try { setPantryInput(localStorage.getItem(PANTRY_STORAGE_KEY) ?? '') } catch { /* ignore */ }
+  }, [])
+
+  // Keep the plan for this browser session, so it survives "Log this meal",
+  // the grocery list and coming back to this page
+  useEffect(() => {
+    try {
+      const saved = sessionStorage.getItem(PLAN_SESSION_KEY)
+      if (saved) setPlan(JSON.parse(saved) as VerifiedMealPlan)
+    } catch { /* ignore */ }
+  }, [])
+
+  useEffect(() => {
+    if (!plan) return
+    try { sessionStorage.setItem(PLAN_SESSION_KEY, JSON.stringify(plan)) } catch { /* ignore */ }
+  }, [plan])
+
+  const swapMeal: SwapMeal = async (dayIndex, mealIndex) => {
+    if (!plan) return 'No plan loaded.'
+    const day = plan.days[dayIndex]
+    const meal = day?.meals[mealIndex]
+    if (!meal) return 'Meal not found.'
+    try {
+      const res = await fetch('/api/ai/meal-plan/swap', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mealType: meal.mealType,
+          mealName: meal.name,
+          otherMealNames: day.meals.filter((_, i) => i !== mealIndex).map((m) => m.name),
+          targetKcal: meal.totals.calories >= 50 ? Math.min(meal.totals.calories, 2500) : undefined,
+          pantry: plan.pantry ?? [],
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.meal) return data.error ?? 'Could not swap this meal. Please try again.'
+      setPlan((prev) => {
+        if (!prev) return prev
+        const days = prev.days.map((d, i) =>
+          i === dayIndex ? replaceMealInDay(d, mealIndex, data.meal as VerifiedMeal, prev.calorieTarget) : d
+        )
+        return { ...prev, days }
+      })
+      return null
+    } catch {
+      return 'Network error — please try again.'
+    }
+  }
+
+  function updatePantry(value: string) {
+    setPantryInput(value)
+    try { localStorage.setItem(PANTRY_STORAGE_KEY, value) } catch { /* ignore */ }
+  }
+
+  useEffect(() => {
+    fetch('/api/profile/me')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        const p = d?.profile
+        setHideCalories(Boolean(p?.hideCalories) || Boolean(p?.hasEdHistory))
+      })
+      .catch(() => {/* keep hidden on error */})
+  }, [])
 
   async function handleGenerate() {
     setLoading(true)
@@ -360,7 +551,7 @@ export default function PlanPage() {
       const res = await fetch('/api/ai/meal-plan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ days }),
+        body: JSON.stringify({ days, pantry: pantryItems }),
       })
 
       const data = await res.json()
@@ -421,6 +612,25 @@ export default function PlanPage() {
         >
           {loading ? 'Generating…' : 'Generate plan'}
         </button>
+
+        <div className="basis-full">
+          <label htmlFor="pantry" className="block text-sm font-medium text-gray-700 mb-1">
+            Use what I have <span className="font-normal text-gray-400">(optional)</span>
+          </label>
+          <input
+            id="pantry"
+            type="text"
+            value={pantryInput}
+            onChange={(e) => updatePantry(e.target.value)}
+            placeholder="e.g. rice, canned chickpeas, spinach, eggs"
+            className="w-full rounded border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+          />
+          <p className="mt-1 text-xs text-gray-500">
+            {pantryItems.length > 0
+              ? `Meals will be built around ${pantryItems.length} ingredient${pantryItems.length === 1 ? '' : 's'} you have — they're left off your grocery list. Allergy and food-preference rules still apply.`
+              : `Separate with commas (up to ${MAX_PANTRY_ITEMS}). Meals will be built around them and they won't be added to your grocery list.`}
+          </p>
+        </div>
       </div>
 
       {/* Loading */}
@@ -444,6 +654,8 @@ export default function PlanPage() {
 
       {/* Plan results */}
       {plan && !loading && (
+        <SwapContext.Provider value={swapMeal}>
+        <PantryContext.Provider value={plan.pantry ?? []}>
         <div className="space-y-6">
           {/* Sensitive condition warning */}
           {plan.sensitiveConditionWarning && (
@@ -452,9 +664,28 @@ export default function PlanPage() {
             </div>
           )}
 
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <AddPlanToGroceryButton key={plan.days.flatMap((d) => d.meals.map((m) => m.name)).join("|")} plan={plan} />
+          </div>
+
+          {/* Calorie range the portions were sized to */}
+          {plan.calorieTarget && (
+            <p className="text-xs text-gray-500">
+              {hideCalories
+                ? 'Portion sizes are adjusted to fit your profile.'
+                : `Portion sizes are adjusted to fit ${
+                    plan.calorieTarget.source === 'general'
+                      ? 'the general guideline of'
+                      : 'your daily range of'
+                  } ${plan.calorieTarget.rangeMin.toLocaleString()}–${plan.calorieTarget.rangeMax.toLocaleString()} kcal${
+                    plan.calorieTarget.source === 'general' ? '.' : ' from your profile.'
+                  }`}
+            </p>
+          )}
+
           {/* Day sections */}
-          {plan.days.map((day) => (
-            <DaySection key={day.dayLabel} day={day} hideCalories={hideCalories} />
+          {plan.days.map((day, dayIndex) => (
+            <DaySection key={`${dayIndex}-${day.dayLabel}`} day={day} dayIndex={dayIndex} hideCalories={hideCalories} />
           ))}
 
           {/* Disclaimers */}
@@ -466,6 +697,8 @@ export default function PlanPage() {
             ))}
           </div>
         </div>
+        </PantryContext.Provider>
+        </SwapContext.Provider>
       )}
 
       {/* Empty state — no plan generated yet */}
