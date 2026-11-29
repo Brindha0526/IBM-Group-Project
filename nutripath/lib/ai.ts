@@ -30,6 +30,8 @@ export interface PlanProfile {
   /** Daily calorie range the plan should land in (resolveCalorieTarget). Portions are
    *  re-scaled in code afterwards, so this only gives the AI a sensible starting point. */
   calorieRange?: { min: number; max: number }
+  /** Ingredients the user already has at home ("use what I have"), sanitised */
+  pantry?: string[]
 }
 
 export interface PlanGoal {
@@ -133,6 +135,12 @@ function buildUserPrompt(
     lines.push('Very busy: every meal should take about 15 minutes or less to prepare, or be easy to batch-cook ahead.')
   } else if (profile.schedule === 'moderate') {
     lines.push('Keep most meals under 30 minutes to prepare.')
+  }
+
+  if (profile.pantry && profile.pantry.length > 0) {
+    lines.push(
+      `The person already has these ingredients at home: ${profile.pantry.join(', ')}. Build meals around them where they fit every rule above (never break an allergen or dietary rule to use one); add other common ingredients as needed.`
+    )
   }
 
   if (profile.calorieRange) {

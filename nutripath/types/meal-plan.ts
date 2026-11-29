@@ -125,6 +125,8 @@ export interface VerifiedDayPlan {
 export interface VerifiedMealPlan {
   days: VerifiedDayPlan[]
   calorieTarget?: CalorieTarget
+  /** Ingredients the user said they already have (left off the grocery list) */
+  pantry?: string[]
   sensitiveConditionWarning?: string
   disclaimers: string[]
 }

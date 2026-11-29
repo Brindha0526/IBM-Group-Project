@@ -8,7 +8,7 @@
 // Nutrition numbers are USDA-sourced — the AI never produces them.
 // A "Not medical advice" note is shown per GUIDELINES §Safety rules rule 9.
 
-import { useEffect, useState } from 'react'
+import { createContext, useContext, useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { buildMealPrefill, saveMealPrefill } from '@/lib/meal-prefill'
 import {
@@ -19,6 +19,10 @@ import {
   mergeGroceryItems,
   saveGroceryItems,
 } from '@/lib/grocery'
+import { isPantryItem, parsePantryInput, PANTRY_STORAGE_KEY, MAX_PANTRY_ITEMS } from '@/lib/pantry'
+
+/** Ingredients the user has at home, for the plan currently shown */
+const PantryContext = createContext<string[]>([])
 import type {
   VerifiedMealPlan,
   VerifiedDayPlan,
@@ -95,12 +99,18 @@ function IngredientList({
   verified: VerifiedIngredient[]
   unverified: UnverifiedIngredient[]
 }) {
+  const pantry = useContext(PantryContext)
   return (
     <ul className="space-y-1">
       {verified.map((ing) => (
         <li key={ing.fdcId + ing.name} className="text-sm">
           <div className="flex items-start justify-between gap-2">
             <span className="text-gray-800">
+              {isPantryItem(ing.name, pantry) && (
+                <span className="mr-1 rounded bg-green-50 border border-green-200 px-1 py-0.5 text-[10px] font-medium uppercase tracking-wide text-green-700" title="You said you have this">
+                  have
+                </span>
+              )}
               {ing.name}{' '}
               <span className="text-gray-400 text-xs">
                 ({ing.servingG} g · {ing.usdaDescription})
@@ -155,7 +165,8 @@ function IngredientList({
 }
 
 function SaveToGroceryButton({ meal, dayLabel }: { meal: VerifiedMeal; dayLabel: string }) {
-  const items = mealToGroceryItems(meal, dayLabel)
+  const pantry = useContext(PantryContext)
+  const items = mealToGroceryItems(meal, dayLabel, pantry)
   const [saved, setSaved] = useState(false)
 
   // Read localStorage after mount (not during render) to avoid a hydration
@@ -193,7 +204,7 @@ function SaveToGroceryButton({ meal, dayLabel }: { meal: VerifiedMeal; dayLabel:
 /** Adds every meal in the plan to the grocery list in one go. */
 function AddPlanToGroceryButton({ plan }: { plan: VerifiedMealPlan }) {
   const [done, setDone] = useState(false)
-  const items = plan.days.flatMap((d) => d.meals.flatMap((m) => mealToGroceryItems(m, d.dayLabel)))
+  const items = plan.days.flatMap((d) => d.meals.flatMap((m) => mealToGroceryItems(m, d.dayLabel, plan.pantry ?? [])))
   if (items.length === 0) return null
 
   function handleClick() {
@@ -416,6 +427,18 @@ export default function PlanPage() {
   // Hide calories if the user set the toggle OR disclosed an ED history.
   // Defaults to hidden until the profile loads so numbers never flash on screen.
   const [hideCalories, setHideCalories] = useState(true)
+  // "Use what I have" — remembered on this device
+  const [pantryInput, setPantryInput] = useState('')
+  const pantryItems = parsePantryInput(pantryInput)
+
+  useEffect(() => {
+    try { setPantryInput(localStorage.getItem(PANTRY_STORAGE_KEY) ?? '') } catch { /* ignore */ }
+  }, [])
+
+  function updatePantry(value: string) {
+    setPantryInput(value)
+    try { localStorage.setItem(PANTRY_STORAGE_KEY, value) } catch { /* ignore */ }
+  }
 
   useEffect(() => {
     fetch('/api/profile/me')
@@ -436,7 +459,7 @@ export default function PlanPage() {
       const res = await fetch('/api/ai/meal-plan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ days }),
+        body: JSON.stringify({ days, pantry: pantryItems }),
       })
 
       const data = await res.json()
@@ -497,6 +520,25 @@ export default function PlanPage() {
         >
           {loading ? 'Generating…' : 'Generate plan'}
         </button>
+
+        <div className="basis-full">
+          <label htmlFor="pantry" className="block text-sm font-medium text-gray-700 mb-1">
+            Use what I have <span className="font-normal text-gray-400">(optional)</span>
+          </label>
+          <input
+            id="pantry"
+            type="text"
+            value={pantryInput}
+            onChange={(e) => updatePantry(e.target.value)}
+            placeholder="e.g. rice, canned chickpeas, spinach, eggs"
+            className="w-full rounded border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+          />
+          <p className="mt-1 text-xs text-gray-500">
+            {pantryItems.length > 0
+              ? `Meals will be built around ${pantryItems.length} ingredient${pantryItems.length === 1 ? '' : 's'} you have — they're left off your grocery list. Allergy and food-preference rules still apply.`
+              : `Separate with commas (up to ${MAX_PANTRY_ITEMS}). Meals will be built around them and they won't be added to your grocery list.`}
+          </p>
+        </div>
       </div>
 
       {/* Loading */}
@@ -520,6 +562,7 @@ export default function PlanPage() {
 
       {/* Plan results */}
       {plan && !loading && (
+        <PantryContext.Provider value={plan.pantry ?? []}>
         <div className="space-y-6">
           {/* Sensitive condition warning */}
           {plan.sensitiveConditionWarning && (
@@ -561,6 +604,7 @@ export default function PlanPage() {
             ))}
           </div>
         </div>
+        </PantryContext.Provider>
       )}
 
       {/* Empty state — no plan generated yet */}

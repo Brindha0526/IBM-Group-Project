@@ -20,6 +20,7 @@ import { searchFoods, getFoodDetail } from '@/lib/usda'
 import { runSafetyRules, checkSensitiveConditions } from '@/lib/safety'
 import { buildDietRestrictions, checkDietRestrictions, type DietRestriction } from '@/lib/diet-rules'
 import { resolveCalorieTarget, fitDayToTarget, sumNutrients } from '@/lib/meal-calories'
+import { sanitizePantry } from '@/lib/pantry'
 import type { PlanProfile, PlanGoal } from '@/lib/ai'
 import type { ProfileInput, FoodInput } from '@/types/safety'
 import type {
@@ -39,6 +40,8 @@ import type {
 
 const RequestSchema = z.object({
   days: z.union([z.literal(1), z.literal(7)]).default(1),
+  // "Use what I have" — cleaned and capped by sanitizePantry
+  pantry: z.array(z.string().max(60)).max(30).default([]).transform(sanitizePantry),
 })
 
 // ---------------------------------------------------------------------------
@@ -288,7 +291,7 @@ export async function POST(request: Request) {
       { status: 422 }
     )
   }
-  const { days } = parsed.data
+  const { days, pantry } = parsed.data
 
   // 3. Load profile + goals
   const userRecord = await prisma.user.findUnique({
@@ -352,6 +355,7 @@ export async function POST(request: Request) {
     generalOnly: sensitiveCheck.level !== 'ok',
   })
   planProfile.calorieRange = { min: calorieTarget.rangeMin, max: calorieTarget.rangeMax }
+  planProfile.pantry = pantry
 
   // 6. AI → USDA → Safety pipeline with up to 2 retries
   const MAX_RETRIES = 2
@@ -413,6 +417,7 @@ export async function POST(request: Request) {
   const result: VerifiedMealPlan = {
     days: verifiedDays,
     calorieTarget,
+    pantry,
     sensitiveConditionWarning: sensitiveCheck.level !== 'ok'
       ? sensitiveCheck.warnings[0]
       : undefined,

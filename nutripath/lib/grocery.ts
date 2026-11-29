@@ -4,6 +4,10 @@
 // plain-text export. Pure functions are tested in tests/grocery.test.ts.
 
 import { isSafetyRemoval, type VerifiedMeal } from '@/types/meal-plan'
+import { isPantryItem } from '@/lib/pantry'
+import { ingredientKey } from '@/lib/ingredient-key'
+
+export { ingredientKey }
 
 export const GROCERY_STORAGE_KEY = 'nutripath_grocery_items'
 export const GROCERY_CHECKED_KEY = 'nutripath_grocery_checked'
@@ -63,11 +67,13 @@ export function saveCheckedKeys(keys: Set<string>): void {
  * Grocery items for a meal: verified ingredients plus ones USDA had no data
  * for — but never ingredients removed for the user's allergies or diet.
  */
-export function mealToGroceryItems(meal: VerifiedMeal, dayLabel: string): GroceryItem[] {
+export function mealToGroceryItems(meal: VerifiedMeal, dayLabel: string, pantry: string[] = []): GroceryItem[] {
   return [
     ...meal.ingredients.map((i) => ({ name: i.name, servingG: i.servingG })),
     ...meal.unverifiedIngredients.filter((u) => !isSafetyRemoval(u)).map((u) => ({ name: u.name, servingG: u.servingG })),
-  ].map((i) => ({ ...i, mealName: meal.name, dayLabel }))
+  ]
+    .filter((i) => !isPantryItem(i.name, pantry)) // already at home
+    .map((i) => ({ ...i, mealName: meal.name, dayLabel }))
 }
 
 /** Adds items, replacing any earlier copy of the same meal on the same day. */
@@ -81,19 +87,6 @@ export function isMealInList(existing: GroceryItem[], mealName: string, dayLabel
 }
 
 // ─── Combining + sections ─────────────────────────────────────────────────────
-
-/** Key that treats "Tomatoes" and "tomato" as the same ingredient. */
-export function ingredientKey(name: string): string {
-  const n = name.trim().toLowerCase().replace(/\s+/g, ' ')
-  const words = n.split(' ')
-  const last = words[words.length - 1]
-  let singular = last
-  if (last.endsWith('ies') && last.length > 4) singular = last.slice(0, -3) + 'y'
-  else if (last.endsWith('oes') && last.length > 4) singular = last.slice(0, -2)
-  else if (last.endsWith('s') && !/(ss|us|is)$/.test(last) && last.length > 3) singular = last.slice(0, -1)
-  words[words.length - 1] = singular
-  return words.join(' ')
-}
 
 export const GROCERY_SECTIONS = [
   'Produce',
