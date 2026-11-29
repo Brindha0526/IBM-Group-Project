@@ -20,6 +20,7 @@ import type {
   IngredientNutrients,
   MealType,
 } from '@/types/meal-plan'
+import { isSafetyRemoval } from '@/types/meal-plan'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -120,17 +121,27 @@ function IngredientList({
         </li>
       ))}
 
-      {unverified.map((ing, i) => (
-        <li key={i} className="text-sm">
-          <div className="flex items-start justify-between gap-2">
-            <span className="text-gray-500 line-through">{ing.name}</span>
-            <span className="shrink-0 text-xs font-medium text-gray-500 bg-gray-100 border border-gray-200 rounded px-1.5 py-0.5">
-              Data unavailable
+      {unverified.map((ing, i) =>
+        isSafetyRemoval(ing) ? (
+          <li key={i} className="text-sm">
+            <div className="flex items-start justify-between gap-2">
+              <span className="text-gray-500 line-through">{ing.name}</span>
+              <span className="shrink-0 text-xs font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">
+                Removed for you
+              </span>
+            </div>
+            <p className="text-xs text-gray-500 ml-2">{ing.reason.replace(/^Safety check:\s*/, '')}</p>
+          </li>
+        ) : (
+          <li key={i} className="flex items-start justify-between gap-2 text-sm">
+            <span className="text-gray-700">
+              {ing.name}
+              <span className="ml-1 text-xs text-gray-400">{ing.servingG}g</span>
             </span>
-          </div>
-          <p className="text-xs text-gray-400 ml-2">{ing.reason}</p>
-        </li>
-      ))}
+            <span className="shrink-0 text-xs text-gray-400">no USDA data</span>
+          </li>
+        )
+      )}
     </ul>
   )
 }
@@ -243,6 +254,8 @@ function MealCard({
   hideCalories: boolean
 }) {
   const [expanded, setExpanded] = useState(true)
+  const removedCount = meal.unverifiedIngredients.filter(isSafetyRemoval).length
+  const noDataCount = meal.unverifiedIngredients.length - removedCount
 
   return (
     <div
@@ -265,10 +278,10 @@ function MealCard({
               ⚠ Safety note
             </span>
           )}
-          {/* USDA lookup failures — data missing but not a safety concern */}
-          {meal.unverifiedIngredients.length > 0 && (
-            <span className="text-xs text-gray-500 bg-gray-100 border border-gray-200 rounded px-1.5 py-0.5">
-              {meal.unverifiedIngredients.length} nutrition unknown
+          {/* Ingredients removed by a safety rule (e.g. on the allergen list) */}
+          {removedCount > 0 && (
+            <span className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">
+              {removedCount} removed for you
             </span>
           )}
           {meal.unverifiedIngredients.length === 0 && meal.ingredients.length > 0 && !meal.ingredients.some((i) => i.safetyLevel === 'warn') && (
@@ -310,12 +323,10 @@ function MealCard({
             </div>
           )}
 
-          {meal.unverifiedIngredients.length > 0 && (
-            <p className="text-xs text-gray-500 bg-gray-50 border border-gray-100 rounded px-2 py-1.5">
-              ⚠ {meal.unverifiedIngredients.length} ingredient
-              {meal.unverifiedIngredients.length > 1 ? 's' : ''} could not be verified in
-              USDA — nutrient totals exclude{' '}
-              {meal.unverifiedIngredients.length > 1 ? 'them' : 'it'}.
+          {noDataCount > 0 && meal.ingredients.length > 0 && (
+            <p className="text-xs text-gray-400">
+              Totals cover {meal.ingredients.length} of {meal.ingredients.length + noDataCount} ingredients
+              (USDA has no data for the rest).
             </p>
           )}
 
@@ -330,6 +341,12 @@ function MealCard({
   )
 }
 
+const FIT_LABELS: Record<string, { text: string; className: string }> = {
+  'in-range': { text: 'within your range', className: 'text-green-700' },
+  below: { text: 'a little under your range', className: 'text-gray-500' },
+  above: { text: 'a little over your range', className: 'text-gray-500' },
+}
+
 function DaySection({
   day,
   hideCalories,
@@ -337,16 +354,27 @@ function DaySection({
   day: VerifiedDayPlan
   hideCalories: boolean
 }) {
+  const fit = day.calorieFit
+  const fitLabel = fit ? FIT_LABELS[fit.status] : undefined
   return (
     <section className="space-y-3">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-x-3">
         <h3 className="text-base font-bold text-gray-900">{day.dayLabel}</h3>
         {!hideCalories && (
           <span className="text-sm text-gray-500 tabular-nums">
             ~{fmt(day.dayTotals.calories, 0)} kcal
+            {fitLabel && <span className={`ml-1.5 text-xs ${fitLabel.className}`}>· {fitLabel.text}</span>}
           </span>
         )}
       </div>
+
+      {/* No numbers here, so it shows even when calories are hidden */}
+      {fit?.floorWarning && (
+        <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          This day came out lighter than recommended. Eating enough supports your energy — consider
+          adding a snack or slightly larger portions, or generate a new plan.
+        </p>
+      )}
 
       <div className="space-y-3">
         {day.meals.map((meal) => (
@@ -494,6 +522,21 @@ export default function PlanPage() {
             <div className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-3 text-sm text-amber-800">
               <strong>Note:</strong> {plan.sensitiveConditionWarning}
             </div>
+          )}
+
+          {/* Calorie range the portions were sized to */}
+          {plan.calorieTarget && (
+            <p className="text-xs text-gray-500">
+              {hideCalories
+                ? 'Portion sizes are adjusted to fit your profile.'
+                : `Portion sizes are adjusted to fit ${
+                    plan.calorieTarget.source === 'general'
+                      ? 'the general guideline of'
+                      : 'your daily range of'
+                  } ${plan.calorieTarget.rangeMin.toLocaleString()}–${plan.calorieTarget.rangeMax.toLocaleString()} kcal${
+                    plan.calorieTarget.source === 'general' ? '.' : ' from your profile.'
+                  }`}
+            </p>
           )}
 
           {/* Day sections */}

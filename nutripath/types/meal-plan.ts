@@ -66,6 +66,41 @@ export interface UnverifiedIngredient {
   name: string
   servingG: number
   reason: string         // e.g. "USDA data not found"
+  /**
+   * 'safety' = removed by a safety rule (e.g. allergen);
+   * 'diet' = conflicts with the user's dietary rules / preferences;
+   * 'no-data' = USDA lookup failed
+   */
+  kind?: 'safety' | 'diet' | 'no-data'
+}
+
+/** True when the ingredient was deliberately removed (safety or dietary rule), not missing data. */
+export function isSafetyRemoval(ing: UnverifiedIngredient): boolean {
+  return (
+    ing.kind === 'safety' ||
+    ing.kind === 'diet' ||
+    (ing.kind === undefined && ing.reason.startsWith('Safety check'))
+  )
+}
+
+export type CalorieTargetSource = 'profile' | 'goal' | 'general'
+
+/** The daily calorie range a plan was fitted to (see lib/meal-calories.ts). */
+export interface CalorieTarget {
+  targetKcal: number
+  rangeMin: number
+  rangeMax: number
+  source: CalorieTargetSource
+}
+
+export type DayCalorieStatus = 'in-range' | 'below' | 'above' | 'unknown'
+
+export interface CalorieFit {
+  status: DayCalorieStatus
+  /** Portion factor that was applied (1 = unchanged) */
+  scale: number
+  /** Supportive message when the day is under CALORIE_FLOOR */
+  floorWarning?: string
 }
 
 /** A verified meal with USDA-sourced per-meal nutrient totals. */
@@ -82,11 +117,14 @@ export interface VerifiedDayPlan {
   dayLabel: string
   meals: VerifiedMeal[]
   dayTotals: IngredientNutrients
+  /** How the day compares with the user's calorie range (after portion scaling) */
+  calorieFit?: CalorieFit
 }
 
 /** Final verified meal plan returned to the client. */
 export interface VerifiedMealPlan {
   days: VerifiedDayPlan[]
+  calorieTarget?: CalorieTarget
   sensitiveConditionWarning?: string
   disclaimers: string[]
 }

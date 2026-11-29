@@ -27,6 +27,9 @@ export interface PlanProfile {
   hasKidneyDisease: boolean
   takesInsulin: boolean
   hasEdHistory: boolean
+  /** Daily calorie range the plan should land in (resolveCalorieTarget). Portions are
+   *  re-scaled in code afterwards, so this only gives the AI a sensible starting point. */
+  calorieRange?: { min: number; max: number }
 }
 
 export interface PlanGoal {
@@ -67,7 +70,7 @@ RULES (must follow exactly):
 3. Never include medication names or supplement dosages in any output.
 4. Output only ingredient names and suggested serving sizes in grams.
 5. Each ingredient name should be a simple, common food name that can be looked up in USDA FoodData Central (e.g. "brown rice", "chicken breast", "lentils").
-6. Use realistic single-serving portion sizes targeting roughly 1800–2000 kcal total per day across all meals. Typical examples: cooked grains 150–180g, meat/fish 100–130g, vegetables 80–100g, legumes cooked 120–150g, dairy 100–150g, fruit 100–120g, nuts/seeds 20–30g, bread 50–60g.
+6. Use realistic portion sizes so each day's meals together land in the daily calorie range given in the request. Typical single-serving examples: cooked grains 150–180g, meat/fish 100–130g, vegetables 80–100g, legumes cooked 120–150g, dairy 100–150g, fruit 100–120g, nuts/seeds 20–30g, bread 50–60g.
 
 JSON schema to follow exactly:
 {
@@ -102,11 +105,15 @@ function buildUserPrompt(
   }
 
   if (profile.religiousRules.length > 0) {
-    lines.push(`Dietary rules: ${profile.religiousRules.join(', ')}.`)
+    lines.push(
+      `Religious / ethical dietary rules — follow these strictly in every meal and ingredient: ${profile.religiousRules.join(', ')}.`
+    )
   }
 
   if (profile.preferences.length > 0) {
-    lines.push(`Preferences: ${profile.preferences.join(', ')}.`)
+    lines.push(
+      `Food preferences — respect these; "no X" or "avoid X" means never include X: ${profile.preferences.join(', ')}.`
+    )
   }
 
   if (profile.allergens.length > 0) {
@@ -115,12 +122,23 @@ function buildUserPrompt(
     )
   }
 
-  if (profile.budget === 'low') {
-    lines.push('Use affordable, budget-friendly ingredients.')
+  // Values match the onboarding options (components/ProfileWizard.tsx)
+  if (profile.budget === 'budget_conscious') {
+    lines.push('Budget-conscious: use affordable staples (beans, lentils, rice, oats, eggs, frozen and seasonal vegetables) and reuse ingredients across meals.')
+  } else if (profile.budget === 'moderate') {
+    lines.push('Keep ingredients reasonably priced and widely available.')
   }
 
-  if (profile.schedule === 'busy_weekdays') {
-    lines.push('Keep weekday meals quick to prepare (under 30 minutes).')
+  if (profile.schedule === 'very_busy') {
+    lines.push('Very busy: every meal should take about 15 minutes or less to prepare, or be easy to batch-cook ahead.')
+  } else if (profile.schedule === 'moderate') {
+    lines.push('Keep most meals under 30 minutes to prepare.')
+  }
+
+  if (profile.calorieRange) {
+    lines.push(
+      `Daily calorie range: aim for about ${profile.calorieRange.min}–${profile.calorieRange.max} kcal per day across all meals (adjust portion sizes, not the number of meals).`
+    )
   }
 
   // Care-team flags → phrased as general nutrient guidance, never as diagnoses
@@ -165,7 +183,7 @@ function buildUserPrompt(
   }
 
   lines.push(
-    'Each day should include breakfast, lunch, dinner, and one snack. Use 3–5 ingredients per meal. Ingredient names must be simple common names suitable for USDA FoodData Central lookup. Keep portions to typical single-serving sizes (see rules) so the total day stays around 1800–2000 kcal.'
+    'Each day should include breakfast, lunch, dinner, and one snack. Use 3–5 ingredients per meal. Ingredient names must be simple common names suitable for USDA FoodData Central lookup. Choose portion sizes so each day fits the daily calorie range above.'
   )
 
   return lines.join('\n')

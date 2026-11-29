@@ -18,6 +18,8 @@ import { prisma } from '@/lib/prisma'
 import { generateMealPlan } from '@/lib/ai'
 import { searchFoods, getFoodDetail } from '@/lib/usda'
 import { runSafetyRules, checkSensitiveConditions } from '@/lib/safety'
+import { buildDietRestrictions, checkDietRestrictions, type DietRestriction } from '@/lib/diet-rules'
+import { resolveCalorieTarget, fitDayToTarget, sumNutrients } from '@/lib/meal-calories'
 import type { PlanProfile, PlanGoal } from '@/lib/ai'
 import type { ProfileInput, FoodInput } from '@/types/safety'
 import type {
@@ -84,36 +86,37 @@ function scaleNutrients(
   }
 }
 
-function sumNutrients(list: IngredientNutrients[]): IngredientNutrients {
-  return list.reduce(
-    (acc, n) => ({
-      calories:  Math.round((acc.calories  + n.calories)  * 10) / 10,
-      proteinG:  Math.round((acc.proteinG  + n.proteinG)  * 10) / 10,
-      carbsG:    Math.round((acc.carbsG    + n.carbsG)    * 10) / 10,
-      fatG:      Math.round((acc.fatG      + n.fatG)      * 10) / 10,
-      fiberG:    Math.round((acc.fiberG    + n.fiberG)    * 10) / 10,
-      sodiumMg:  Math.round((acc.sodiumMg  + n.sodiumMg)  * 10) / 10,
-      ironMg:    Math.round((acc.ironMg    + n.ironMg)    * 10) / 10,
-      calciumMg: Math.round((acc.calciumMg + n.calciumMg) * 10) / 10,
-    }),
-    { calories: 0, proteinG: 0, carbsG: 0, fatG: 0, fiberG: 0, sodiumMg: 0, ironMg: 0, calciumMg: 0 }
-  )
-}
 
 // ---------------------------------------------------------------------------
 // Ingredient verification — USDA lookup + safety check
 // ---------------------------------------------------------------------------
 
+function dietRemoval(ing: RawIngredient, broken: string[]): UnverifiedIngredient {
+  return {
+    name: ing.name,
+    servingG: ing.servingG,
+    reason: `Doesn't fit your food preferences (${broken.join(', ')})`,
+    kind: 'diet',
+  }
+}
+
 async function verifyIngredient(
   ing: RawIngredient,
-  profileInput: ProfileInput
+  profileInput: ProfileInput,
+  restrictions: DietRestriction[]
 ): Promise<{ verified: VerifiedIngredient | null; unverified: UnverifiedIngredient | null }> {
+  // 0. Dietary rules / preferences on the ingredient name (no lookup needed)
+  const brokenByName = checkDietRestrictions(ing.name, restrictions)
+  if (brokenByName.length > 0) {
+    return { verified: null, unverified: dietRemoval(ing, brokenByName) }
+  }
+
   // 1. USDA search
   const results = await searchFoods(ing.name)
   if (results.length === 0) {
     return {
       verified: null,
-      unverified: { name: ing.name, servingG: ing.servingG, reason: 'USDA data not found' },
+      unverified: { name: ing.name, servingG: ing.servingG, reason: 'USDA data not found', kind: 'no-data' },
     }
   }
 
@@ -127,7 +130,7 @@ async function verifyIngredient(
   if (!detail) {
     return {
       verified: null,
-      unverified: { name: ing.name, servingG: ing.servingG, reason: 'USDA detail fetch failed' },
+      unverified: { name: ing.name, servingG: ing.servingG, reason: 'USDA detail fetch failed', kind: 'no-data' },
     }
   }
 
@@ -163,6 +166,12 @@ async function verifyIngredient(
   //    (GUIDELINES rule 3: allergens are blocked from ALL plans).
   const safetyResult = runSafetyRules(foodInput, profileInput)
 
+  // 4b. Dietary rules on the matched USDA food (e.g. "stock" → "Soup, chicken broth")
+  const brokenByFood = checkDietRestrictions(detail.description, restrictions)
+  if (safetyResult.level !== 'block' && brokenByFood.length > 0) {
+    return { verified: null, unverified: dietRemoval(ing, brokenByFood) }
+  }
+
   if (safetyResult.level === 'block') {
     // Blocked ingredients are dropped
     return {
@@ -171,6 +180,7 @@ async function verifyIngredient(
         name: ing.name,
         servingG: ing.servingG,
         reason: `Safety check: ${safetyResult.warnings.join('; ')}`,
+        kind: 'safety',
       },
     }
   }
@@ -200,11 +210,12 @@ async function verifyIngredient(
 
 async function verifyMeal(
   meal: RawMeal,
-  profileInput: ProfileInput
+  profileInput: ProfileInput,
+  restrictions: DietRestriction[]
 ): Promise<VerifiedMeal> {
   // Verify all ingredients in parallel
   const results = await Promise.all(
-    meal.ingredients.map((ing) => verifyIngredient(ing, profileInput))
+    meal.ingredients.map((ing) => verifyIngredient(ing, profileInput, restrictions))
   )
 
   const verified: VerifiedIngredient[] = results
@@ -216,8 +227,9 @@ async function verifyMeal(
     .filter((u): u is UnverifiedIngredient => u !== null)
 
   const totals = sumNutrients(verified.map((v) => v.nutrients))
+  // Missing USDA data alone isn't a warning; safety notes and removals are
   const hasWarnings =
-    unverified.length > 0 ||
+    unverified.some((u) => u.kind === 'safety' || u.kind === 'diet') ||
     verified.some((v) => v.safetyLevel === 'warn')
 
   return {
@@ -330,6 +342,17 @@ export async function POST(request: Request) {
   // Sensitive condition check → general-only mode (surfaced as a warning on the plan)
   const sensitiveCheck = checkSensitiveConditions(profileInput)
 
+  // Dietary rules + "no X" preferences from onboarding, enforced in code
+  const restrictions = buildDietRestrictions(dbProfile.religiousRules, dbProfile.preferences)
+
+  // Daily calorie range from onboarding (general reference in general-only mode)
+  const calorieTarget = resolveCalorieTarget({
+    caloricGoalKcal: dbProfile.caloricGoalKcal,
+    calorieGoal: dbGoals.find((g) => ['calories', 'energy', 'kcal'].includes(g.nutrient.toLowerCase())) ?? null,
+    generalOnly: sensitiveCheck.level !== 'ok',
+  })
+  planProfile.calorieRange = { min: calorieTarget.rangeMin, max: calorieTarget.rangeMax }
+
   // 6. AI → USDA → Safety pipeline with up to 2 retries
   const MAX_RETRIES = 2
   let verifiedDays: VerifiedDayPlan[] = []
@@ -348,17 +371,21 @@ export async function POST(request: Request) {
     const dayResults: VerifiedDayPlan[] = await Promise.all(
       rawPlan.days.map(async (rawDay) => {
         const meals = await Promise.all(
-          rawDay.meals.map((meal) => verifyMeal(meal, profileInput))
+          rawDay.meals.map((meal) => verifyMeal(meal, profileInput, restrictions))
         )
         const dayTotals = sumNutrients(meals.map((m) => m.totals))
-        return { dayLabel: rawDay.dayLabel, meals, dayTotals }
+        // Scale portions into the user's calorie range, recomputing from USDA values
+        const { day, fit } = fitDayToTarget({ dayLabel: rawDay.dayLabel, meals, dayTotals }, calorieTarget)
+        return { ...day, calorieFit: fit }
       })
     )
 
     verifiedDays = dayResults
 
-    // Retry if more than 50% of ingredients were blocked
-    if (blockedFraction(dayResults) > 0.5 && attempt < MAX_RETRIES) {
+    // Retry if more than 50% of ingredients were blocked, or a day is still
+    // under the calorie floor after scaling
+    const underFloor = dayResults.some((d) => d.calorieFit?.floorWarning)
+    if ((blockedFraction(dayResults) > 0.5 || underFloor) && attempt < MAX_RETRIES) {
       continue
     }
 
@@ -385,6 +412,7 @@ export async function POST(request: Request) {
 
   const result: VerifiedMealPlan = {
     days: verifiedDays,
+    calorieTarget,
     sensitiveConditionWarning: sensitiveCheck.level !== 'ok'
       ? sensitiveCheck.warnings[0]
       : undefined,
