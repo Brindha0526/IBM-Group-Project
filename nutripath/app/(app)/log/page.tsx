@@ -165,9 +165,15 @@ function MealPrefillPanel({
     <div className="rounded-lg border border-blue-200 bg-blue-50/50 p-4 space-y-3">
       <div className="flex items-start justify-between gap-3">
         <div>
-          <p className="text-xs font-medium uppercase tracking-wide text-blue-700">From your meal plan</p>
+          <p className="text-xs font-medium uppercase tracking-wide text-blue-700">
+            {prefill.source === 'ai' ? 'Estimated ingredients' : 'From your meal plan'}
+          </p>
           <h2 className="text-sm font-semibold text-gray-900">{prefill.mealName}</h2>
-          <p className="text-xs text-gray-500">Adjust the amounts to what you actually ate, then log.</p>
+          <p className="text-xs text-gray-500">
+            {prefill.source === 'ai'
+              ? 'AI suggested these ingredients and typical amounts. Nutrition comes from USDA. Untick anything you didn’t have and adjust the grams, then log.'
+              : 'Adjust the amounts to what you actually ate, then log.'}
+          </p>
         </div>
         <button
           type="button"
@@ -282,6 +288,35 @@ function LogFoodTab({
   const [logs, setLogs] = useState<FoodLogEntry[]>([])
   const [logsLoading, setLogsLoading] = useState(true)
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [breakingDown, setBreakingDown] = useState(false)
+  const [breakdownError, setBreakdownError] = useState<string | null>(null)
+
+  // "Describe what you ate" — AI breaks a dish into USDA-matched ingredients
+  async function handleBreakdown() {
+    const text = query.trim()
+    if (text.length < 2) return
+    setBreakingDown(true)
+    setBreakdownError(null)
+    try {
+      const res = await fetch('/api/ai/food-breakdown', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.prefill) {
+        setMealPrefill(data.prefill as MealPrefill)
+        setQuery('')
+        setResults([])
+      } else {
+        setBreakdownError(data.error ?? 'Could not break this food down.')
+      }
+    } catch {
+      setBreakdownError('Could not reach the server. Please try again.')
+    } finally {
+      setBreakingDown(false)
+    }
+  }
 
   // Load today's logs
   const loadLogs = useCallback(async () => {
@@ -382,6 +417,7 @@ function LogFoodTab({
     <div className="space-y-6">
       {mealPrefill && (
         <MealPrefillPanel
+          key={`${mealPrefill.source ?? 'plan'}:${mealPrefill.mealName}:${mealPrefill.items.map((i) => i.fdcId).join(',')}`}
           prefill={mealPrefill}
           onItemLogged={async () => { onLogged(); await loadLogs() }}
           onClose={() => { clearMealPrefill(); setMealPrefill(null) }}
@@ -406,6 +442,25 @@ function LogFoodTab({
         />
         {searching && (
           <p className="mt-1 text-xs text-gray-500">Searching…</p>
+        )}
+        {!selected && query.trim().length >= 2 && !searching && (
+          <div className="mt-2 rounded border border-dashed border-gray-300 bg-gray-50 px-3 py-2 text-xs text-gray-600">
+            <p>
+              {results.length === 0
+                ? 'No exact match in USDA.'
+                : 'Not what you had?'}{' '}
+              For a dish like a curry or stir-fry, we can list its likely ingredients for you to check.
+            </p>
+            <button
+              type="button"
+              onClick={handleBreakdown}
+              disabled={breakingDown}
+              className="mt-1.5 rounded bg-white border border-blue-300 px-3 py-1 font-medium text-blue-700 hover:bg-blue-50 disabled:opacity-50"
+            >
+              {breakingDown ? 'Working it out…' : `Break down “${query.trim()}” with AI`}
+            </button>
+            {breakdownError && <p className="mt-1 text-red-600">{breakdownError}</p>}
+          </div>
         )}
       </div>
 

@@ -6,6 +6,7 @@
 // safety rules run as usual.
 
 import type { VerifiedMeal } from '@/types/meal-plan'
+import type { USDAFoodSummary } from '@/types/usda'
 
 export const MEAL_PREFILL_KEY = 'nutripath_log_prefill'
 
@@ -27,6 +28,8 @@ export interface MealPrefillSkipped {
 export interface MealPrefill {
   mealName: string
   dayLabel: string
+  /** 'plan' = "Log this meal" from a meal plan; 'ai' = AI breakdown of a described dish */
+  source?: 'plan' | 'ai'
   items: MealPrefillItem[]
   /** Ingredients without USDA data, or dropped by a safety rule — not pre-filled */
   skipped: MealPrefillSkipped[]
@@ -36,6 +39,7 @@ export function buildMealPrefill(meal: VerifiedMeal, dayLabel: string): MealPref
   return {
     mealName: meal.name,
     dayLabel,
+    source: 'plan',
     items: meal.ingredients.map((ing) => ({
       fdcId: ing.fdcId,
       foodName: ing.usdaDescription || ing.name,
@@ -81,4 +85,13 @@ export function loadMealPrefill(): MealPrefill | null {
 
 export function clearMealPrefill(): void {
   try { sessionStorage.removeItem(MEAL_PREFILL_KEY) } catch { /* ignore */ }
+}
+
+/**
+ * Best USDA search result for an ingredient name: prefer Foundation /
+ * SR Legacy (most reliable nutrient data), then the top-ranked result.
+ */
+export function pickBestUsdaMatch(results: USDAFoodSummary[]): USDAFoodSummary | null {
+  if (results.length === 0) return null
+  return results.find((r) => r.dataType === 'Foundation' || r.dataType === 'SR Legacy') ?? results[0]
 }
