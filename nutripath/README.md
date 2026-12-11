@@ -13,7 +13,7 @@ Not medical advice. Always consult your healthcare team.
 | Styling | Tailwind CSS |
 | Database | Supabase (Postgres + Auth) |
 | ORM | Prisma |
-| AI | OpenAI GPT-4o-mini (server-side only) |
+| AI | Anthropic Claude API (server-side only) |
 | Nutrition data | USDA FoodData Central |
 | Dietitian directory | CMS NPI Registry |
 | Testing | Vitest |
@@ -26,8 +26,8 @@ Not medical advice. Always consult your healthcare team.
 ### 1. Clone and install
 
 ```bash
-git clone <repo-url>
-cd nutripath
+git clone https://github.com/Brindha0526/IBM-Group-Project.git
+cd IBM-Group-Project/nutripath
 npm install
 ```
 
@@ -56,8 +56,8 @@ NEXT_PUBLIC_SUPABASE_ANON_KEY=[YOUR-ANON-KEY]
 # These keys must NEVER be prefixed with NEXT_PUBLIC_ — that would expose them
 # to every browser that visits the app.
 
-# OpenAI API key — used only inside Next.js Route Handlers for meal plan generation
-OPENAI_API_KEY=sk-...
+# Anthropic API key — used only inside Next.js Route Handlers for meal plan generation
+ANTHROPIC_API_KEY=sk-ant-...
 
 # USDA FoodData Central API key — used only inside Next.js Route Handlers
 # Register for a free key at https://fdc.nal.usda.gov/api-guide.html
@@ -103,7 +103,7 @@ The app runs at [http://localhost:3000](http://localhost:3000).
 2. **Run `npx prisma migrate dev --name init`** to push the schema to your Supabase Postgres database.
 3. **Enable Email/Password auth** in your Supabase project dashboard under Authentication → Providers.
 4. **Obtain a USDA FoodData Central API key** at [https://fdc.nal.usda.gov/api-guide.html](https://fdc.nal.usda.gov/api-guide.html) (free).
-5. **Obtain an OpenAI API key** at [https://platform.openai.com](https://platform.openai.com) (Phase 2, ST-7).
+5. **Obtain an Anthropic API key** at [https://console.anthropic.com](https://console.anthropic.com).
 
 ---
 
@@ -127,7 +127,7 @@ app/
   api/
     usda/                   ← USDA FoodData Central proxy (server-side)
     npi/                    ← CMS NPI Registry proxy (server-side)
-    ai/                     ← OpenAI meal plan generation (server-side)
+    ai/                     ← Claude meal plan generation (server-side)
 lib/
   supabase/
     server.ts               ← Supabase client for Server Components / Route Handlers
@@ -135,7 +135,7 @@ lib/
   safety/index.ts           ← runSafetyRules() — deterministic, no AI
   usda.ts                   ← USDA FoodData Central client
   npi.ts                    ← CMS NPI Registry client
-  ai.ts                     ← OpenAI client wrapper
+  ai.ts                     ← Anthropic Claude client wrapper
   goals.ts                  ← deriveGoals() / suggestGoalsFromHistory()
 prisma/
   schema.prisma             ← Full data model
@@ -150,7 +150,7 @@ middleware.ts               ← Session refresh + auth redirect
 
 ## Safety notes
 
-- `OPENAI_API_KEY` and `USDA_API_KEY` are **never** prefixed with `NEXT_PUBLIC_`.
+- `ANTHROPIC_API_KEY` and `USDA_API_KEY` are **never** prefixed with `NEXT_PUBLIC_`.
 - All nutrition numbers come from USDA FoodData Central; the source is shown in the UI.
 - Every AI suggestion is verified by `runSafetyRules()` before display.
 - The app never diagnoses; it defers to the user's care team.
